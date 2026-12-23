@@ -35,6 +35,17 @@ comp_len = Zstd.compress_into(data, comp_buf, level: 1)
 out_buf = Bytes.new(data.size)
 out_len = Zstd.decompress_into(comp_buf[0, comp_len], out_buf)
 
+# Explicit reusable context API (amortizes pool acquire/release across tight loops)
+cctx = Zstd.acquire_cctx
+dctx = Zstd.acquire_dctx
+begin
+  clen = Zstd.compress_into_with_ctx(cctx, data, comp_buf, level: 1)
+  dlen = Zstd.decompress_into_with_ctx(dctx, comp_buf[0, clen], out_buf)
+ensure
+  Zstd.release_cctx(cctx)
+  Zstd.release_dctx(dctx)
+end
+
 # Dictionary decompression
 dict_bytes = ("common dictionary prefix " * 50).to_slice
 ddict = Zstd::DDict.new(dict_bytes)

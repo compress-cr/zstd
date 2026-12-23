@@ -234,6 +234,50 @@ module Zstd
     dst[0, written]
   end
 
+  # Compresses `src` using an explicit `LibZstd::CCtx` into a newly allocated `Bytes` slice.
+  def compress_with_ctx(ctx : LibZstd::CCtx, src : Bytes, level : Int32 = DEFAULT_LEVEL) : Bytes
+    bound = compress_bound(src.size)
+    dst = Bytes.new(bound)
+    written = compress_into_with_ctx(ctx, src.to_unsafe, src.size, dst.to_unsafe, dst.size, level)
+    dst[0, written]
+  end
+
+  # Compresses `src` directly into `dst` using an explicit `LibZstd::CCtx` without allocating.
+  # Returns the number of compressed bytes written.
+  def compress_into_with_ctx(
+    ctx : LibZstd::CCtx,
+    src : Bytes,
+    dst : Bytes,
+    level : Int32 = DEFAULT_LEVEL,
+  ) : Int32
+    compress_into_with_ctx(ctx, src.to_unsafe, src.size, dst.to_unsafe, dst.size, level)
+  end
+
+  # Compresses `src_len` bytes from `src` directly into `dst` (capacity `dst_cap`)
+  # using an explicit `LibZstd::CCtx`. Returns the number of compressed bytes written.
+  def compress_into_with_ctx(
+    ctx : LibZstd::CCtx,
+    src : Pointer(UInt8),
+    src_len : Int32,
+    dst : Pointer(UInt8),
+    dst_cap : Int32,
+    level : Int32 = DEFAULT_LEVEL,
+  ) : Int32
+    raise Error.new("Null ZSTD_CCtx") if ctx.null?
+    raise Error.new("Negative src_len: #{src_len}") if src_len < 0
+    raise Error.new("Negative dst_cap: #{dst_cap}") if dst_cap < 0
+    res = LibZstd.compress_cctx(
+      ctx,
+      dst.as(Void*),
+      LibC::SizeT.new(dst_cap),
+      src.as(Void*),
+      LibC::SizeT.new(src_len),
+      level,
+    )
+    check_error!(res, "Zstd compression failed")
+    res.to_i32
+  end
+
   # Compresses `input` using a raw dictionary `dict` into a newly allocated `Bytes` slice.
   def compress_using_dict(input : Bytes, dict : Bytes, level : Int32 = DEFAULT_LEVEL) : Bytes
     bound = compress_bound(input.size)
@@ -272,16 +316,7 @@ module Zstd
     raise Error.new("Negative src_len: #{src_len}") if src_len < 0
     raise Error.new("Negative dst_cap: #{dst_cap}") if dst_cap < 0
     with_cctx do |cctx|
-      res = LibZstd.compress_cctx(
-        cctx,
-        dst.as(Void*),
-        LibC::SizeT.new(dst_cap),
-        src.as(Void*),
-        LibC::SizeT.new(src_len),
-        level,
-      )
-      check_error!(res, "Zstd compression failed")
-      res.to_i32
+      compress_into_with_ctx(cctx, src, src_len, dst, dst_cap, level)
     end
   end
 
@@ -302,7 +337,7 @@ module Zstd
     if content_size == LibZstd::CONTENTSIZE_ERROR
       raise Error.new("Zstd decompression failed: invalid frame header")
     elsif content_size == LibZstd::CONTENTSIZE_UNKNOWN
-      return decompress_stream_unknown_size(input)
+      return with_dctx { |dctx| decompress_stream_unknown_size(dctx, input) }
     elsif content_size > Int32::MAX.to_u64
       raise Error.new("Zstd decompressed size exceeds Int32::MAX: #{content_size}")
     end
@@ -311,6 +346,65 @@ module Zstd
     dst = Bytes.new(ulen)
     written = decompress_into(input, dst)
     dst[0, written]
+  end
+
+  # Decompresses a Zstd frame using an explicit `LibZstd::DCtx` into a newly allocated `Bytes` slice.
+  # When `expected_size` is `nil`, reads the frame content size header (falling
+  # back to streaming decompression for frames without a declared content size).
+  def decompress_with_ctx(ctx : LibZstd::DCtx, src : Bytes, expected_size : Int32? = nil) : Bytes
+    raise Error.new("Null ZSTD_DCtx") if ctx.null?
+    if exp = expected_size
+      raise Error.new("Negative expected_size: #{exp}") if exp < 0
+      return Bytes.empty if exp == 0 && src.empty?
+      dst = Bytes.new(exp)
+      written = decompress_into_with_ctx(ctx, src.to_unsafe, src.size, dst.to_unsafe, dst.size)
+      return dst[0, written]
+    end
+
+    return Bytes.empty if src.empty?
+    content_size = LibZstd.get_frame_content_size(src.to_unsafe.as(Void*), LibC::SizeT.new(src.size))
+    if content_size == LibZstd::CONTENTSIZE_ERROR
+      raise Error.new("Zstd decompression failed: invalid frame header")
+    elsif content_size == LibZstd::CONTENTSIZE_UNKNOWN
+      return decompress_stream_unknown_size(ctx, src)
+    elsif content_size > Int32::MAX.to_u64
+      raise Error.new("Zstd decompressed size exceeds Int32::MAX: #{content_size}")
+    end
+
+    ulen = content_size.to_i32
+    dst = Bytes.new(ulen)
+    written = decompress_into_with_ctx(ctx, src.to_unsafe, src.size, dst.to_unsafe, dst.size)
+    dst[0, written]
+  end
+
+  # Decompresses `src` directly into `dst` using an explicit `LibZstd::DCtx` without allocating.
+  # Returns the exact number of uncompressed bytes written.
+  def decompress_into_with_ctx(ctx : LibZstd::DCtx, src : Bytes, dst : Bytes) : Int32
+    decompress_into_with_ctx(ctx, src.to_unsafe, src.size, dst.to_unsafe, dst.size)
+  end
+
+  # Decompresses `src_len` bytes from `src` directly into `dst` (capacity `dst_cap`)
+  # using an explicit `LibZstd::DCtx`. Returns the exact number of uncompressed bytes written.
+  def decompress_into_with_ctx(
+    ctx : LibZstd::DCtx,
+    src : Pointer(UInt8),
+    src_len : Int32,
+    dst : Pointer(UInt8),
+    dst_cap : Int32,
+  ) : Int32
+    raise Error.new("Null ZSTD_DCtx") if ctx.null?
+    raise Error.new("Negative src_len: #{src_len}") if src_len < 0
+    raise Error.new("Negative dst_cap: #{dst_cap}") if dst_cap < 0
+    return 0 if src_len == 0 && dst_cap == 0
+    res = LibZstd.decompress_dctx(
+      ctx,
+      dst.as(Void*),
+      LibC::SizeT.new(dst_cap),
+      src.as(Void*),
+      LibC::SizeT.new(src_len),
+    )
+    check_error!(res, "Zstd decompression failed")
+    res.to_i32
   end
 
   # Decompresses `input` directly into `dst` without allocating.
@@ -331,15 +425,7 @@ module Zstd
     raise Error.new("Negative dst_cap: #{dst_cap}") if dst_cap < 0
     return 0 if src_len == 0 && dst_cap == 0
     with_dctx do |dctx|
-      res = LibZstd.decompress_dctx(
-        dctx,
-        dst.as(Void*),
-        LibC::SizeT.new(dst_cap),
-        src.as(Void*),
-        LibC::SizeT.new(src_len),
-      )
-      check_error!(res, "Zstd decompression failed")
-      res.to_i32
+      decompress_into_with_ctx(dctx, src, src_len, dst, dst_cap)
     end
   end
 
@@ -364,24 +450,47 @@ module Zstd
     dst : Pointer(UInt8),
     dst_cap : Int32,
   ) : Int32
-    raise Error.new("Negative dst_cap: #{dst_cap}") if dst_cap < 0
-    dd_handle = ddict.to_unsafe
-    return 0 if input.empty? && dst_cap == 0
     with_dctx do |dctx|
-      res = LibZstd.decompress_using_ddict(
-        dctx,
-        dst.as(Void*),
-        LibC::SizeT.new(dst_cap),
-        input.to_unsafe.as(Void*),
-        LibC::SizeT.new(input.size),
-        dd_handle,
-      )
-      check_error!(res, "Zstd dictionary decompression failed")
-      res.to_i32
+      decompress_using_ddict_into_with_ctx(dctx, input, ddict, dst, dst_cap)
     end
   end
 
-  private def decompress_stream_unknown_size(input : Bytes) : Bytes
+  # Decompresses `input` using an explicit `LibZstd::DCtx` and pre-digested `DDict` directly into `dst`.
+  def decompress_using_ddict_into_with_ctx(
+    ctx : LibZstd::DCtx,
+    input : Bytes,
+    ddict : DDict,
+    dst : Bytes,
+  ) : Int32
+    decompress_using_ddict_into_with_ctx(ctx, input, ddict, dst.to_unsafe, dst.size)
+  end
+
+  # Decompresses `input` using an explicit `LibZstd::DCtx` and pre-digested `DDict`
+  # directly into `dst` (capacity `dst_cap`).
+  def decompress_using_ddict_into_with_ctx(
+    ctx : LibZstd::DCtx,
+    input : Bytes,
+    ddict : DDict,
+    dst : Pointer(UInt8),
+    dst_cap : Int32,
+  ) : Int32
+    raise Error.new("Null ZSTD_DCtx") if ctx.null?
+    raise Error.new("Negative dst_cap: #{dst_cap}") if dst_cap < 0
+    dd_handle = ddict.to_unsafe
+    return 0 if input.empty? && dst_cap == 0
+    res = LibZstd.decompress_using_ddict(
+      ctx,
+      dst.as(Void*),
+      LibC::SizeT.new(dst_cap),
+      input.to_unsafe.as(Void*),
+      LibC::SizeT.new(input.size),
+      dd_handle,
+    )
+    check_error!(res, "Zstd dictionary decompression failed")
+    res.to_i32
+  end
+
+  private def decompress_stream_unknown_size(dctx : LibZstd::DCtx, input : Bytes) : Bytes
     in_buf = LibZstd::InBuffer.new(
       src: input.to_unsafe.as(Void*),
       size: LibC::SizeT.new(input.size),
@@ -389,22 +498,20 @@ module Zstd
     )
     chunk = Bytes.new(Math.max(16_384, input.size * 2))
     io = IO::Memory.new(chunk.size)
-    with_dctx do |dctx|
-      last_ret = LibC::SizeT.new(1)
-      while in_buf.pos < in_buf.size
-        out_buf = LibZstd::OutBuffer.new(
-          dst: chunk.to_unsafe.as(Void*),
-          size: LibC::SizeT.new(chunk.size),
-          pos: LibC::SizeT.new(0),
-        )
-        ret = LibZstd.decompress_stream(dctx, pointerof(out_buf), pointerof(in_buf))
-        check_error!(ret, "Zstd streaming decompression failed")
-        io.write(chunk[0, out_buf.pos.to_i32]) if out_buf.pos > 0
-        last_ret = ret
-      end
-      if last_ret != 0
-        raise Error.new("Truncated Zstd frame (expected #{last_ret} more bytes)")
-      end
+    last_ret = LibC::SizeT.new(1)
+    while in_buf.pos < in_buf.size
+      out_buf = LibZstd::OutBuffer.new(
+        dst: chunk.to_unsafe.as(Void*),
+        size: LibC::SizeT.new(chunk.size),
+        pos: LibC::SizeT.new(0),
+      )
+      ret = LibZstd.decompress_stream(dctx, pointerof(out_buf), pointerof(in_buf))
+      check_error!(ret, "Zstd streaming decompression failed")
+      io.write(chunk[0, out_buf.pos.to_i32]) if out_buf.pos > 0
+      last_ret = ret
+    end
+    if last_ret != 0
+      raise Error.new("Truncated Zstd frame (expected #{last_ret} more bytes)")
     end
     io.to_slice
   end

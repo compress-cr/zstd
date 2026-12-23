@@ -113,6 +113,63 @@ describe Zstd do
       Zstd.with_dctx { |dctx| dctx.null?.should be_false }
     end
 
+    it "supports explicit acquire/release and *_with_ctx APIs (slice & raw pointer)" do
+      data = ("explicit-zstd-context-reuse-payload-0123456789 " * 400).to_slice
+      dict = ("explicit-zstd-context-reuse-payload-0123456789 " * 32).to_slice
+      ddict = Zstd::DDict.new(dict)
+      cctx = Zstd.acquire_cctx
+      dctx = Zstd.acquire_dctx
+
+      begin
+        # Allocating compress_with_ctx / decompress_with_ctx (with & without expected_size)
+        compressed = Zstd.compress_with_ctx(cctx, data, level: 1)
+        Zstd.decompress_with_ctx(dctx, compressed, data.size).should eq(data)
+        Zstd.decompress_with_ctx(dctx, compressed).should eq(data)
+
+        # Empty payload handling
+        empty_comp = Zstd.compress_with_ctx(cctx, Bytes.empty)
+        Zstd.decompress_with_ctx(dctx, empty_comp, 0).should eq(Bytes.empty)
+        Zstd.decompress_with_ctx(dctx, Bytes.empty, 0).should eq(Bytes.empty)
+        Zstd.decompress_with_ctx(dctx, Bytes.empty).should eq(Bytes.empty)
+
+        # Zero-alloc Bytes overloads
+        comp_buf = Bytes.new(Zstd.compress_bound(data.size))
+        out_buf = Bytes.new(data.size)
+        clen = Zstd.compress_into_with_ctx(cctx, data, comp_buf, level: 3)
+        dlen = Zstd.decompress_into_with_ctx(dctx, comp_buf[0, clen], out_buf)
+        dlen.should eq(data.size)
+        out_buf[0, dlen].should eq(data)
+
+        # Zero-alloc raw-pointer overloads
+        clen2 = Zstd.compress_into_with_ctx(cctx, data.to_unsafe, data.size, comp_buf.to_unsafe, comp_buf.size, level: 1)
+        dlen2 = Zstd.decompress_into_with_ctx(dctx, comp_buf.to_unsafe, clen2, out_buf.to_unsafe, out_buf.size)
+        dlen2.should eq(data.size)
+        out_buf[0, dlen2].should eq(data)
+
+        # DDict with explicit dctx
+        dcomp = Zstd.compress_using_dict(data, dict, level: 1)
+        dd_len = Zstd.decompress_using_ddict_into_with_ctx(dctx, dcomp, ddict, out_buf)
+        dd_len.should eq(data.size)
+        out_buf[0, dd_len].should eq(data)
+
+        dd_len2 = Zstd.decompress_using_ddict_into_with_ctx(dctx, dcomp, ddict, out_buf.to_unsafe, out_buf.size)
+        dd_len2.should eq(data.size)
+        out_buf[0, dd_len2].should eq(data)
+
+        # Null context checks
+        null_ctx = Pointer(Void).null
+        expect_raises(Zstd::Error, /Null ZSTD_CCtx/) { Zstd.compress_with_ctx(null_ctx, data) }
+        expect_raises(Zstd::Error, /Null ZSTD_CCtx/) { Zstd.compress_into_with_ctx(null_ctx, data, comp_buf) }
+        expect_raises(Zstd::Error, /Null ZSTD_DCtx/) { Zstd.decompress_with_ctx(null_ctx, compressed, data.size) }
+        expect_raises(Zstd::Error, /Null ZSTD_DCtx/) { Zstd.decompress_into_with_ctx(null_ctx, compressed, out_buf) }
+        expect_raises(Zstd::Error, /Null ZSTD_DCtx/) { Zstd.decompress_using_ddict_into_with_ctx(null_ctx, dcomp, ddict, out_buf) }
+      ensure
+        Zstd.release_cctx(cctx)
+        Zstd.release_dctx(dctx)
+        ddict.close
+      end
+    end
+
     it "raises Zstd::Error on corrupt frames and undersized destination buffers" do
       data = ("zstd error check payload " * 200).to_slice
       compressed = Zstd.compress(data)
