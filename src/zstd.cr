@@ -1,5 +1,6 @@
 require "sync"
 
+# :nodoc:
 @[Link("zstd", pkg_config: "libzstd")]
 lib LibZstd
   alias CCtx = Void*
@@ -92,9 +93,23 @@ end
 # High-throughput Zstandard (`libzstd`) wrapper with thread-safe pooled
 # `CCtx` / `DCtx` handles, digested decompression dictionaries (`DDict`),
 # and zero-allocation slice & raw-pointer compression/decompression APIs.
+#
+# ```
+# require "zstd"
+#
+# data = ("hello zstd! " * 200).to_slice
+# compressed = Zstd.compress(data, level: 3)
+# restored = Zstd.decompress(compressed)
+# restored == data # => true
+# ```
 module Zstd
-  VERSION        = "0.1.0"
-  DEFAULT_LEVEL  =  3
+  # Shard version string.
+  VERSION = "0.1.0"
+
+  # Default Zstandard compression level used when `level` is omitted.
+  DEFAULT_LEVEL = 3
+
+  # Maximum number of `CCtx` and `DCtx` handles retained in each internal pool.
   MAX_POOLED_CTX = 32
 
   # Raised when any `libzstd` operation fails or encounters invalid/corrupt frames.
@@ -103,21 +118,45 @@ module Zstd
 
   # Digested Zstandard decompression dictionary (`ZSTD_DDict`) that can be
   # safely shared across concurrent decompression calls.
+  #
+  # Always call `#close` (typically in an `ensure` block) when the dictionary
+  # is no longer needed to promptly free native memory.
+  #
+  # ```
+  # dict = ("common prefix " * 64).to_slice
+  # ddict = Zstd::DDict.new(dict)
+  # begin
+  #   data = ("common prefix value" * 10).to_slice
+  #   compressed = Zstd.compress_using_dict(data, dict)
+  #   restored = Zstd.decompress_using_ddict(compressed, ddict, data.size)
+  # ensure
+  #   ddict.close
+  # end
+  # ```
   class DDict
     @handle : LibZstd::DDict
+
+    # Returns `true` if this dictionary has been closed and its native handle freed.
     getter? closed : Bool = false
 
+    # Creates a new digested decompression dictionary from raw `dict` bytes.
+    #
+    # Raises `Zstd::Error` if `libzstd` fails to allocate the dictionary.
     def initialize(dict : Bytes)
       handle = LibZstd.create_ddict(dict.to_unsafe.as(Void*), LibC::SizeT.new(dict.size))
       raise Error.new("Failed to create ZSTD_DDict") if handle.null?
       @handle = handle
     end
 
+    # Returns the underlying `ZSTD_DDict` pointer.
+    #
+    # Raises `Zstd::Error` if the dictionary has already been closed.
     def to_unsafe : LibZstd::DDict
       raise Error.new("Zstd::DDict is closed") if @closed
       @handle
     end
 
+    # Frees the underlying native `ZSTD_DDict` handle. Idempotent.
     def close : Nil
       return if @closed
       @closed = true
@@ -125,6 +164,8 @@ module Zstd
       @handle = Pointer(Void).null
     end
 
+    # Releases the native `ZSTD_DDict` handle upon garbage collection if not
+    # already closed.
     def finalize : Nil
       close
     end
@@ -138,6 +179,13 @@ module Zstd
   extend self
 
   # Returns the worst-case compressed size in bytes for an input of `src_size` bytes.
+  #
+  # Raises `ArgumentError` if `src_size` is negative, or `Zstd::Error` if
+  # `libzstd` reports an error.
+  #
+  # ```
+  # dst = Bytes.new(Zstd.compress_bound(4096))
+  # ```
   @[AlwaysInline]
   def compress_bound(src_size : Int32 | UInt64) : Int32
     raise ArgumentError.new("src_size must be non-negative, got #{src_size}") if src_size < 0
@@ -150,6 +198,11 @@ module Zstd
 
   # Inspects a Zstd frame header and returns its exact uncompressed byte length,
   # or `nil` if the frame has an unknown content size or invalid header.
+  #
+  # ```
+  # compressed = Zstd.compress("hello world".to_slice)
+  # Zstd.decompressed_size(compressed) # => 11_u64
+  # ```
   @[AlwaysInline]
   def decompressed_size(input : Bytes) : UInt64?
     return nil if input.empty?
@@ -158,8 +211,10 @@ module Zstd
     size
   end
 
-  # Acquires a `LibZstd::CCtx` from the pool (or allocates a new one).
-  # Callers must return it via `release_cctx`. Prefer `with_cctx` when scoped.
+  # Acquires a compression context from the pool (or allocates a new one).
+  #
+  # Callers must return it via `release_cctx`. Prefer `with_cctx` when the
+  # context lifetime can be scoped to a block.
   def acquire_cctx : LibZstd::CCtx
     ctx = @@cctx_mutex.synchronize { @@cctx_pool.pop? }
     return ctx if ctx
@@ -168,7 +223,8 @@ module Zstd
     created
   end
 
-  # Returns a `LibZstd::CCtx` to the pool or frees it if the pool is full.
+  # Returns a compression context to the pool, or frees it if the pool is at
+  # `MAX_POOLED_CTX`.
   def release_cctx(cctx : LibZstd::CCtx) : Nil
     return if cctx.null?
     kept = @@cctx_mutex.synchronize do
@@ -182,8 +238,10 @@ module Zstd
     LibZstd.free_cctx(cctx) unless kept
   end
 
-  # Acquires a `LibZstd::DCtx` from the pool (or allocates a new one).
-  # Callers must return it via `release_dctx`. Prefer `with_dctx` when scoped.
+  # Acquires a decompression context from the pool (or allocates a new one).
+  #
+  # Callers must return it via `release_dctx`. Prefer `with_dctx` when the
+  # context lifetime can be scoped to a block.
   def acquire_dctx : LibZstd::DCtx
     ctx = @@dctx_mutex.synchronize { @@dctx_pool.pop? }
     return ctx if ctx
@@ -192,7 +250,8 @@ module Zstd
     created
   end
 
-  # Returns a `LibZstd::DCtx` to the pool or frees it if the pool is full.
+  # Returns a decompression context to the pool, or frees it if the pool is at
+  # `MAX_POOLED_CTX`.
   def release_dctx(dctx : LibZstd::DCtx) : Nil
     return if dctx.null?
     kept = @@dctx_mutex.synchronize do
@@ -206,7 +265,16 @@ module Zstd
     LibZstd.free_dctx(dctx) unless kept
   end
 
-  # Borrows a pooled `LibZstd::CCtx` for the duration of the block.
+  # Borrows a pooled compression context for the duration of the block and
+  # guarantees its return via `release_cctx`.
+  #
+  # ```
+  # dst = Bytes.new(Zstd.compress_bound(1024))
+  # Zstd.with_cctx do |cctx|
+  #   n = Zstd.compress_into_with_ctx(cctx, "payload".to_slice, dst, level: 1)
+  #   dst[0, n]
+  # end
+  # ```
   def with_cctx(& : LibZstd::CCtx -> T) : T forall T
     cctx = acquire_cctx
     begin
@@ -216,7 +284,17 @@ module Zstd
     end
   end
 
-  # Borrows a pooled `LibZstd::DCtx` for the duration of the block.
+  # Borrows a pooled decompression context for the duration of the block and
+  # guarantees its return via `release_dctx`.
+  #
+  # ```
+  # compressed = Zstd.compress("payload".to_slice)
+  # out_buf = Bytes.new(7)
+  # Zstd.with_dctx do |dctx|
+  #   n = Zstd.decompress_into_with_ctx(dctx, compressed, out_buf)
+  #   out_buf[0, n]
+  # end
+  # ```
   def with_dctx(& : LibZstd::DCtx -> T) : T forall T
     dctx = acquire_dctx
     begin
@@ -227,6 +305,14 @@ module Zstd
   end
 
   # Compresses `input` into a newly allocated `Bytes` slice.
+  #
+  # NOTE: Allocates a buffer of `compress_bound(input.size)` bytes and returns
+  # a zero-copy subslice `dst[0, written]` backed by that allocation. Call `.dup`
+  # if retaining the result long-term and minimizing memory usage matters.
+  #
+  # ```
+  # compressed = Zstd.compress("hello zstd!".to_slice, level: 3)
+  # ```
   def compress(input : Bytes, level : Int32 = DEFAULT_LEVEL) : Bytes
     bound = compress_bound(input.size)
     dst = Bytes.new(bound)
@@ -234,7 +320,17 @@ module Zstd
     dst[0, written]
   end
 
-  # Compresses `src` using an explicit `LibZstd::CCtx` into a newly allocated `Bytes` slice.
+  # Compresses `src` using an explicit compression context into a newly
+  # allocated `Bytes` slice.
+  #
+  # NOTE: Returns a zero-copy subslice `dst[0, written]` backed by a
+  # `compress_bound(src.size)`-sized allocation.
+  #
+  # ```
+  # Zstd.with_cctx do |cctx|
+  #   compressed = Zstd.compress_with_ctx(cctx, "hello zstd!".to_slice, level: 1)
+  # end
+  # ```
   def compress_with_ctx(ctx : LibZstd::CCtx, src : Bytes, level : Int32 = DEFAULT_LEVEL) : Bytes
     bound = compress_bound(src.size)
     dst = Bytes.new(bound)
@@ -242,8 +338,14 @@ module Zstd
     dst[0, written]
   end
 
-  # Compresses `src` directly into `dst` using an explicit `LibZstd::CCtx` without allocating.
-  # Returns the number of compressed bytes written.
+  # Compresses `src` directly into `dst` using an explicit compression context
+  # without allocating. Returns the number of compressed bytes written.
+  #
+  # ```
+  # data = "hello zstd!".to_slice
+  # dst = Bytes.new(Zstd.compress_bound(data.size))
+  # written = Zstd.with_cctx { |cctx| Zstd.compress_into_with_ctx(cctx, data, dst) }
+  # ```
   def compress_into_with_ctx(
     ctx : LibZstd::CCtx,
     src : Bytes,
@@ -254,7 +356,7 @@ module Zstd
   end
 
   # Compresses `src_len` bytes from `src` directly into `dst` (capacity `dst_cap`)
-  # using an explicit `LibZstd::CCtx`. Returns the number of compressed bytes written.
+  # using an explicit compression context. Returns the number of compressed bytes written.
   def compress_into_with_ctx(
     ctx : LibZstd::CCtx,
     src : Pointer(UInt8),
@@ -279,6 +381,14 @@ module Zstd
   end
 
   # Compresses `input` using a raw dictionary `dict` into a newly allocated `Bytes` slice.
+  #
+  # NOTE: Returns a zero-copy subslice `dst[0, written]` backed by a
+  # `compress_bound(input.size)`-sized allocation.
+  #
+  # ```
+  # dict = ("common prefix " * 50).to_slice
+  # compressed = Zstd.compress_using_dict("common prefix item".to_slice, dict)
+  # ```
   def compress_using_dict(input : Bytes, dict : Bytes, level : Int32 = DEFAULT_LEVEL) : Bytes
     bound = compress_bound(input.size)
     dst = Bytes.new(bound)
@@ -300,6 +410,13 @@ module Zstd
 
   # Compresses `input` directly into `dst` without allocating a result buffer.
   # Returns the number of compressed bytes written.
+  #
+  # ```
+  # data = "hello zstd!".to_slice
+  # dst = Bytes.new(Zstd.compress_bound(data.size))
+  # written = Zstd.compress_into(data, dst, level: 1)
+  # compressed = dst[0, written]
+  # ```
   def compress_into(input : Bytes, dst : Bytes, level : Int32 = DEFAULT_LEVEL) : Int32
     compress_into(input.to_unsafe, input.size, dst.to_unsafe, dst.size, level)
   end
@@ -321,8 +438,17 @@ module Zstd
   end
 
   # Decompresses a Zstd frame into a newly allocated `Bytes` slice.
+  #
   # When `expected_size` is `nil`, reads the frame content size header (falling
   # back to streaming decompression for frames without a declared content size).
+  # Pass `expected_size` when the uncompressed length is already known to skip
+  # header inspection and size the output buffer directly.
+  #
+  # ```
+  # compressed = Zstd.compress("hello zstd!".to_slice)
+  # restored = Zstd.decompress(compressed)
+  # restored_known = Zstd.decompress(compressed, expected_size: 11)
+  # ```
   def decompress(input : Bytes, expected_size : Int32? = nil) : Bytes
     if exp = expected_size
       raise Error.new("Negative expected_size: #{exp}") if exp < 0
@@ -348,9 +474,16 @@ module Zstd
     dst[0, written]
   end
 
-  # Decompresses a Zstd frame using an explicit `LibZstd::DCtx` into a newly allocated `Bytes` slice.
+  # Decompresses a Zstd frame using an explicit decompression context into a
+  # newly allocated `Bytes` slice.
+  #
   # When `expected_size` is `nil`, reads the frame content size header (falling
   # back to streaming decompression for frames without a declared content size).
+  #
+  # ```
+  # compressed = Zstd.compress("hello zstd!".to_slice)
+  # restored = Zstd.with_dctx { |dctx| Zstd.decompress_with_ctx(dctx, compressed) }
+  # ```
   def decompress_with_ctx(ctx : LibZstd::DCtx, src : Bytes, expected_size : Int32? = nil) : Bytes
     raise Error.new("Null ZSTD_DCtx") if ctx.null?
     if exp = expected_size
@@ -377,14 +510,20 @@ module Zstd
     dst[0, written]
   end
 
-  # Decompresses `src` directly into `dst` using an explicit `LibZstd::DCtx` without allocating.
-  # Returns the exact number of uncompressed bytes written.
+  # Decompresses `src` directly into `dst` using an explicit decompression
+  # context without allocating. Returns the exact number of uncompressed bytes written.
+  #
+  # ```
+  # compressed = Zstd.compress("hello zstd!".to_slice)
+  # out_buf = Bytes.new(11)
+  # written = Zstd.with_dctx { |dctx| Zstd.decompress_into_with_ctx(dctx, compressed, out_buf) }
+  # ```
   def decompress_into_with_ctx(ctx : LibZstd::DCtx, src : Bytes, dst : Bytes) : Int32
     decompress_into_with_ctx(ctx, src.to_unsafe, src.size, dst.to_unsafe, dst.size)
   end
 
   # Decompresses `src_len` bytes from `src` directly into `dst` (capacity `dst_cap`)
-  # using an explicit `LibZstd::DCtx`. Returns the exact number of uncompressed bytes written.
+  # using an explicit decompression context. Returns the exact number of uncompressed bytes written.
   def decompress_into_with_ctx(
     ctx : LibZstd::DCtx,
     src : Pointer(UInt8),
@@ -409,6 +548,12 @@ module Zstd
 
   # Decompresses `input` directly into `dst` without allocating.
   # Returns the exact number of uncompressed bytes written.
+  #
+  # ```
+  # compressed = Zstd.compress("hello zstd!".to_slice)
+  # out_buf = Bytes.new(11)
+  # written = Zstd.decompress_into(compressed, out_buf)
+  # ```
   def decompress_into(input : Bytes, dst : Bytes) : Int32
     decompress_into(input.to_unsafe, input.size, dst.to_unsafe, dst.size)
   end
@@ -430,6 +575,18 @@ module Zstd
   end
 
   # Decompresses `input` using a pre-digested `DDict` into a newly allocated `Bytes` slice.
+  #
+  # ```
+  # dict = ("common prefix " * 50).to_slice
+  # ddict = Zstd::DDict.new(dict)
+  # begin
+  #   data = "common prefix value".to_slice
+  #   comp = Zstd.compress_using_dict(data, dict)
+  #   restored = Zstd.decompress_using_ddict(comp, ddict, data.size)
+  # ensure
+  #   ddict.close
+  # end
+  # ```
   def decompress_using_ddict(input : Bytes, ddict : DDict, expected_size : Int32) : Bytes
     raise Error.new("Negative expected_size: #{expected_size}") if expected_size < 0
     return Bytes.empty if expected_size == 0 && input.empty?
@@ -439,11 +596,18 @@ module Zstd
   end
 
   # Decompresses `input` using a pre-digested `DDict` directly into `dst`.
+  # Returns the exact number of uncompressed bytes written.
+  #
+  # ```
+  # out_buf = Bytes.new(expected_size)
+  # written = Zstd.decompress_using_ddict_into(compressed, ddict, out_buf)
+  # ```
   def decompress_using_ddict_into(input : Bytes, ddict : DDict, dst : Bytes) : Int32
     decompress_using_ddict_into(input, ddict, dst.to_unsafe, dst.size)
   end
 
   # Decompresses `input` using a pre-digested `DDict` directly into `dst` (capacity `dst_cap`).
+  # Returns the exact number of uncompressed bytes written.
   def decompress_using_ddict_into(
     input : Bytes,
     ddict : DDict,
@@ -455,7 +619,16 @@ module Zstd
     end
   end
 
-  # Decompresses `input` using an explicit `LibZstd::DCtx` and pre-digested `DDict` directly into `dst`.
+  # Decompresses `input` using an explicit decompression context and
+  # pre-digested `DDict` directly into `dst`. Returns the exact number of
+  # uncompressed bytes written.
+  #
+  # ```
+  # out_buf = Bytes.new(expected_size)
+  # written = Zstd.with_dctx do |dctx|
+  #   Zstd.decompress_using_ddict_into_with_ctx(dctx, compressed, ddict, out_buf)
+  # end
+  # ```
   def decompress_using_ddict_into_with_ctx(
     ctx : LibZstd::DCtx,
     input : Bytes,
@@ -465,8 +638,9 @@ module Zstd
     decompress_using_ddict_into_with_ctx(ctx, input, ddict, dst.to_unsafe, dst.size)
   end
 
-  # Decompresses `input` using an explicit `LibZstd::DCtx` and pre-digested `DDict`
-  # directly into `dst` (capacity `dst_cap`).
+  # Decompresses `input` using an explicit decompression context and
+  # pre-digested `DDict` directly into `dst` (capacity `dst_cap`).
+  # Returns the exact number of uncompressed bytes written.
   def decompress_using_ddict_into_with_ctx(
     ctx : LibZstd::DCtx,
     input : Bytes,
