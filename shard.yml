@@ -1,5 +1,5 @@
 name: zstd
-version: 0.1.0
+version: 1.0.0
 
 authors:
   - Stephen Belanger
@@ -7,6 +7,10 @@ authors:
 description: |
   Crystal bindings and thread-safe pooled CCtx/DCtx/DDict wrapper for Facebook's
   Zstandard (libzstd) compression library with zero-allocation buffer and pointer APIs.
+
+homepage: https://github.com/compress-cr/zstd
+repository: https://github.com/compress-cr/zstd
+documentation: https://compress-cr.github.io/zstd
 
 crystal: '>= 1.22.0'
 license: MIT

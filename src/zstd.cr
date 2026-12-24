@@ -104,7 +104,7 @@ end
 # ```
 module Zstd
   # Shard version string.
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 
   # Default Zstandard compression level used when `level` is omitted.
   DEFAULT_LEVEL = 3
